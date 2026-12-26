@@ -1,28 +1,46 @@
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from tkinter import ttk, messagebox, simpledialog
-from DataMeng import LicenseStorage
+from DataMeng import LicenseStorage, COLUMNS
+from tkinter import filedialog
+from pathlib import Path
+import base64
+import re
+import win32crypt
 import json
+from activation import startup_keys, activate_windows
 
-COLUMNS = ['ID', 'License', 'SerialNumber', 'DateTime', 'Status']
+CONFIG_FILE = Path("config.json")
+DEFAULT_DB = {"host": "localhost", "port": 3306, "database": "licenses", "user": "", "password": ""}
 
-CONFIG_FILE = "config.json"
 
 def load_config():
-    default = {"folder_path": "Projects", "last_project": ""}
-    try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        # merge defaults (in case file is missing keys)
-        return {**default, **(data or {})}
-    except Exception:
-        return default
+    if not CONFIG_FILE.exists():
+        return {}
+    return json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
 
-def save_config(cfg: dict):
-    try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2)
-    except Exception:
-        pass
+
+def save_config(cfg):
+    temp = CONFIG_FILE.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    temp.replace(CONFIG_FILE)
+
+
+def protect(password):
+    if not password:
+        return ""
+    blob = win32crypt.CryptProtectData(password.encode(), None, None, None, None, 1)
+    return base64.b64encode(blob).decode()
+
+
+def connection_options(config):
+    options = {**DEFAULT_DB, **config.get("mysql", {})}
+    if options["password"]:
+        blob = base64.b64decode(options["password"])
+        options["password"] = win32crypt.CryptUnprotectData(blob, None, None, None, 1)[1].decode()
+    return options
+
+
 def apply_app_style(root):
     # Use "clam" so ttk colors actually apply (vista ignores many custom colors)
     style = ttk.Style(root)
@@ -47,11 +65,11 @@ def apply_app_style(root):
     style.configure(".", font=("Segoe UI", 10), background=BG, foreground=TEXT)
     style.configure("App.TFrame", background=BG)
 
-    style.configure("Card.TFrame", background=PANEL_BG, borderwidth=1, relief="solid")
+    style.configure("Card.TFrame", background=PANEL_BG, borderwidth=0, relief="flat")
     style.configure("Card.TLabelframe", background=PANEL_BG, borderwidth=1, relief="solid")
     style.configure("Card.TLabelframe.Label", background=PANEL_BG, foreground=TEXT, font=("Segoe UI", 10, "bold"))
 
-    style.configure("Title.TLabel", background=BG, foreground=TEXT, font=("Segoe UI", 12, "bold"))
+    style.configure("Title.TLabel", background=BG, foreground=TEXT, font=("Segoe UI", 15, "bold"))
     style.configure("Section.TLabel", background=PANEL_BG, foreground=TEXT, font=("Segoe UI", 10, "bold"))
     style.configure("Muted.TLabel", background=PANEL_BG, foreground=MUTED, font=("Segoe UI", 9))
 
@@ -87,7 +105,13 @@ def apply_app_style(root):
         borderwidth=1,
         relief="solid"
     )
-    style.map("Secondary.TButton", background=[("active", "#f4f6f8")])
+
+    style.configure("Danger.Secondary.TButton", foreground="#ac3037")
+    style.map("Danger.Secondary.TButton", background=[("active", "#fff1f0")])
+    style.configure("PanelTitle.TLabel", background=PANEL_BG, foreground=NAVY,
+                    font=("Segoe UI", 13, "bold"))
+    style.map("Secondary.TButton", foreground=[("disabled", "#8893a3")],
+              background=[("active", "#eef3fa")])
 
     # ---- Treeview ----
     style.configure(
@@ -95,7 +119,7 @@ def apply_app_style(root):
         background="#ffffff",
         fieldbackground="#ffffff",
         foreground=TEXT,
-        rowheight=28,
+        rowheight=32,
         bordercolor=BORDER,
         borderwidth=1,
         relief="solid"
@@ -103,6 +127,7 @@ def apply_app_style(root):
     style.configure(
         "App.Treeview.Heading",
         background=HEADER_BG,
+        padding=(6, 8),
         foreground=TEXT,
         font=("Segoe UI", 10, "bold"),
         relief="solid",
@@ -154,8 +179,8 @@ class AddLicensesDialog(tk.Toplevel):
         if not licenses:
             messagebox.showwarning("Missing", "Please paste at least one license.")
             return
-        self.on_submit(licenses)
-        self.destroy()
+        if self.on_submit(licenses) is not False:
+            self.destroy()
 
 
 class LicenseLoggerGUI:
@@ -163,24 +188,61 @@ class LicenseLoggerGUI:
         self.root = root
         self.storage = storage
         self.config = config
+        self.visible_rows = []
+        self.activation_worker = ThreadPoolExecutor(max_workers=1)
+        self.busy = False
+        self.startup = self.activation_worker.submit(startup_keys)
 
         self.root.title("License Logger")
-        self.root.geometry("1300x600")
+        self.root.geometry("1300x720")
+        self.root.minsize(960, 590)
 
         self.project_var = tk.StringVar(value="")
         self.next_license_var = tk.StringVar(value="")
 
         self._build_ui()
-        self._load_projects()
-        self.refresh_table()
+        self._show_projects([])
+        self.root.after_idle(self.connect_saved)
+        self.show_startup_keys()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
     
     def on_close(self):
-        # persist last selected project + folder path
-        self.config["last_project"] = self.project_var.get().strip()
-        self.config["folder_path"] = getattr(self.storage, "FolderPath", "Projects")
-        save_config(self.config)
+        if self.busy:
+            return
+        self.activation_worker.shutdown(wait=False, cancel_futures=True)
+        try:
+            if self.storage:
+                save_config(self.config)
+        except OSError as exc:
+            messagebox.showerror("Settings", str(exc))
         self.root.destroy()
+
+    def connect_saved(self):
+        if self.config.get("mysql", {}).get("user"):
+            try:
+                self.connect(connection_options(self.config), False)
+                return
+            except Exception as exc:
+                messagebox.showerror("Database connection failed", str(exc))
+        self.open_settings()
+
+    def connect(self, options, persist, reuse_password=False):
+        if reuse_password:
+            saved = self.config["mysql"]
+            if any(options[k] != saved[k] for k in ("host", "port", "user")):
+                raise ValueError("Enter a password for the new server or username.")
+            options = {**options, "password": connection_options(self.config)["password"]}
+        storage = LicenseStorage(options)
+        storage.initialize()
+        projects = storage.listProjects()
+        if persist:
+            encrypted = saved["password"] if reuse_password else protect(options["password"])
+            updated = {**self.config, "mysql": {**options, "password": encrypted}}
+            save_config(updated)
+            self.config = updated
+        self.storage = storage
+        self._show_projects(projects)
+        self.refresh_table()
 
     def _build_ui(self):
         apply_app_style(self.root)
@@ -190,12 +252,14 @@ class LicenseLoggerGUI:
 
         ttk.Label(header, text="License Logger", style="Title.TLabel").pack(side="left")
         ttk.Button(header, text="Settings", style="Secondary.TButton", command=self.open_settings).pack(side="right")
+        self.activation_label = ttk.Label(header, text="", style="Muted.TLabel")
+        self.activation_label.pack(side="right", padx=12)
 
-        main = ttk.Frame(self.root, style="App.TFrame", padding=12)
+        main = ttk.Frame(self.root, style="App.TFrame", padding=(16, 0, 16, 16))
         main.pack(fill="both", expand=True)
 
         # ---- LEFT CARD ----
-        left = ttk.Frame(main, style="Card.TFrame", padding=14, width=290)
+        left = ttk.Frame(main, style="Card.TFrame", padding=18, width=330)
         left.pack(side="left", fill="y", padx=(0, 12))
         left.pack_propagate(False)
 
@@ -209,73 +273,73 @@ class LicenseLoggerGUI:
         self.project_cb.pack(fill="x")
         self.project_cb.bind("<<ComboboxSelected>>", lambda e: self._on_project_changed())
 
-        self.no_projects_label = ttk.Label(left, text="", style="Muted.TLabel")
-        self.no_projects_label.pack(anchor="w", pady=(6, 0))
-
-        # Buttons row (like screenshot: big/navy)
-        proj_btns = ttk.Frame(left, style="Card.TFrame")
-        proj_btns.pack(fill="x", pady=(12, 0))
-
-        self.create_project_btn = ttk.Button(proj_btns, text="Create Project", style="Primary.TButton", command=self.create_project)
-        self.create_project_btn.pack(fill="x", pady=(0, 10))
-
-        self.add_licenses_btn = ttk.Button(proj_btns, text="Add Licenses", style="Primary.TButton", command=self.add_licenses)
-        self.add_licenses_btn.pack(fill="x")
+        self.editor_btn = ttk.Button(left, text="Project Editor", style="Secondary.TButton",
+                                     command=self.open_project_editor)
+        self.editor_btn.pack(fill="x", pady=(10, 0))
+        ttk.Separator(left).pack(fill="x", pady=(24, 4))
 
         # Next unused license (readonly)
         ttk.Label(left, text="Next Unused License", style="Section.TLabel").pack(anchor="w", pady=(18, 6))
         self.next_license_entry = ttk.Entry(left, textvariable=self.next_license_var, state="readonly")
         self.next_license_entry.pack(fill="x")
 
-        # Worked / Didn't Work
-        btn_row = ttk.Frame(left, style="Card.TFrame")
-        btn_row.pack(fill="x", pady=(18, 0))
+        self.activate_btn = ttk.Button(left, text="Activate", style="Primary.TButton",
+                                       command=self.activate)
+        self.activate_btn.pack(fill="x", pady=(18, 0))
 
-        self.worked_btn = ttk.Button(btn_row, text="Worked", style="Primary.TButton", command=self.mark_worked)
-        self.worked_btn.pack(side="left", expand=True, fill="x", padx=(0, 8))
+        ttk.Separator(left).pack(fill="x", pady=22)
+        self.add_licenses_btn = ttk.Button(left, text="Add Licenses", style="Primary.TButton",
+                                           command=self.add_licenses)
+        self.add_licenses_btn.pack(fill="x")
 
-        self.didnt_work_btn = ttk.Button(btn_row, text="Didnt Work", style="Primary.TButton", command=self.mark_expired)
-        self.didnt_work_btn.pack(side="left", expand=True, fill="x", padx=(8, 0))
-
-        ttk.Separator(left, orient="horizontal").pack(fill="x", pady=(18, 14))
-
-        # Optional controls
-        self.refresh_btn = ttk.Button(left, text="Refresh Table", style="Secondary.TButton", command=self.refresh_table)
-        self.refresh_btn.pack(fill="x", pady=(0, 10))
-
-        self.edit_btn = ttk.Button(left, text="Edit License", style="Secondary.TButton", command=self.edit_selection)
-        self.edit_btn.pack(fill="x", pady=(0, 10))
-
-        self.delete_btn = ttk.Button(left, text="Delete License", style="Secondary.TButton", command=self.delete_selected)
-        self.delete_btn.pack(fill="x")
+        toolbar = ttk.Frame(right, style="Card.TFrame")
+        toolbar.pack(fill="x", pady=(0, 10))
+        self.table_title = ttk.Label(toolbar, text="Licenses", style="PanelTitle.TLabel")
+        self.table_title.pack(side="left", padx=6)
+        self.refresh_btn = ttk.Button(toolbar, text="Refresh", style="Secondary.TButton",
+                                      command=self.refresh_table)
+        self.edit_btn = ttk.Button(toolbar, text="Edit License", style="Secondary.TButton",
+                                   command=self.edit_selection)
+        self.delete_btn = ttk.Button(toolbar, text="Delete License", style="Danger.Secondary.TButton",
+                                     command=self.delete_selected)
+        for button in (self.delete_btn, self.edit_btn, self.refresh_btn):
+            button.pack(side="right", padx=(6, 0))
 
         # ---- TABLE ----
         self.tree = ttk.Treeview(right, columns=COLUMNS, show="headings", selectmode="extended", style="App.Treeview")
-        self.tree.tag_configure("expired", background="#ffd6d6")  # soft red
-        self.tree.tag_configure("unused",  background="#dff5df")  # soft green
-        self.tree.tag_configure("used",    background="#fff3c4")  # soft yellow
+        self.tree.tag_configure("expired", background="#ffd6d6")
+        self.tree.tag_configure("unused", background="#dff5df")
+        self.tree.tag_configure("used", background="#fff3c4")
 
-        for col in COLUMNS:
-            self.tree.heading(col, text=col)
-            self.tree.column(col, width=150, anchor="center")
+        headings = {"SerialNumber": "Serial Number", "DateTime": "Date & Time"}
+        for col, width in zip(COLUMNS, (56, 310, 180, 176, 100)):
+            self.tree.heading(col, text=headings.get(col, col))
+            self.tree.column(col, width=width, minwidth=width, stretch=col != "ID",
+                             anchor="w" if col == "License" else "center")
 
-        self.tree.column("License", width=360, anchor="w")
-
+        hsb = ttk.Scrollbar(right, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(xscrollcommand=hsb.set)
+        hsb.pack(side="bottom", fill="x")
         vsb = ttk.Scrollbar(right, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
 
-        self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
 
 
     # ---------- Project loading / enabling ----------
     def _load_projects(self):
-        projects = self.storage.listProjects() or []
+        try:
+            self._show_projects(self.storage.listProjects())
+        except Exception as exc:
+            messagebox.showerror("Database error", str(exc))
+
+    def _show_projects(self, projects):
         if not projects:
             self.project_cb["values"] = ["No projects"]
             self.project_var.set("No projects")
             self.project_cb.configure(state="disabled")
-            self.no_projects_label.config(text="No projects")
+
 
             self._set_project_actions_enabled(False)
             self._set_next_unused_display(None)
@@ -283,7 +347,7 @@ class LicenseLoggerGUI:
 
         self.project_cb.configure(state="readonly")
         self.project_cb["values"] = projects
-        self.no_projects_label.config(text="")
+
 
         last = (self.config.get("last_project") or "").strip()
         if last and last in projects:
@@ -293,14 +357,12 @@ class LicenseLoggerGUI:
                 self.project_var.set(projects[0])
 
         self._set_project_actions_enabled(True)
-        self._update_next_unused_license()
 
 
     def _set_project_actions_enabled(self, enabled: bool):
         state = "normal" if enabled else "disabled"
         self.add_licenses_btn.configure(state=state)
-        self.worked_btn.configure(state=state)
-        self.didnt_work_btn.configure(state=state)
+        self.activate_btn.configure(state=state)
         self.refresh_btn.configure(state=state)
         self.edit_btn.configure(state=state)
         self.delete_btn.configure(state=state)
@@ -313,40 +375,231 @@ class LicenseLoggerGUI:
         save_config(self.config)
 
         self.refresh_table()
-        self._update_next_unused_license()
 
     # ---------- Next unused ----------
     def _set_next_unused_display(self, text: str | None):
+        self.activate_btn.configure(state="normal" if text and not self.busy else "disabled")
         self.next_license_var.set(text if text else "No unused licenses")
 
-    def _get_next_unused_row(self):
+    def _get_next_unused_row(self, rows=None):
         project = self.project_var.get().strip()
         if not project or project == "No projects":
             return None
-        rows = self.storage.fetchAllLicenses(project) or []
+        if rows is None:
+            rows = self.visible_rows
         for r in rows:
             if str(r.get("Status", "")).strip().lower() == "unused":
                 return r
         return None
 
-    def _update_next_unused_license(self):
-        row = self._get_next_unused_row()
+    def _update_next_unused_license(self, rows=None):
+        row = self._get_next_unused_row(rows)
         if not row:
             self._set_next_unused_display(None)
         else:
             self._set_next_unused_display(str(row.get("License", "")).strip() or "(empty)")
 
+    def show_startup_keys(self):
+        if not self.startup.done():
+            self.root.after(250, self.show_startup_keys)
+            return
+        try:
+            keys = ", ".join(self.startup.result()) or "none"
+        except RuntimeError:
+            keys = "unavailable"
+        self.activation_label.configure(text=f"Windows at startup: {keys}")
+
+    def activate(self):
+        row = self._get_next_unused_row()
+        if self.busy or not row:
+            return
+        storage = self.storage
+        project = self.project_var.get().strip()
+        number, key = row["ID"], row["License"]
+        self.busy = True
+        self.activate_btn.configure(state="disabled", text="Activating...")
+        self.root.attributes("-disabled", True)
+
+        def run():
+            try:
+                serial = storage.getSerialNumber()
+            except Exception as exc:
+                raise RuntimeError("Could not read the BIOS serial. Activation was not started.") from exc
+            if not serial:
+                raise RuntimeError("Missing BIOS serial. Activation was not started.")
+            return storage.activate_next(project, number, key, serial, activate_windows)
+
+        future = self.activation_worker.submit(run)
+
+        def finish():
+            if not future.done():
+                self.root.after(250, finish)
+                return
+            self.root.attributes("-disabled", False)
+            self.busy = False
+            self.activate_btn.configure(text="Activate")
+            try:
+                status = future.result()
+            except Exception as exc:
+                messagebox.showerror("Activation incomplete", f"{project} / ID {number}\n\n{exc}", parent=self.root)
+            else:
+                result = ("Windows activated. License marked Used." if status == "Used"
+                          else "Windows blocked the key (0xC004C003). License marked Expired.")
+                messagebox.showinfo("Activation result", f"{project} / ID {number}\n{result}", parent=self.root)
+            self.refresh_table()
+
+        finish()
+
     # ---------- Settings ----------
     def open_settings(self):
         top = tk.Toplevel(self.root)
         top.title("Settings")
-        top.geometry("360x200")
         top.transient(self.root)
         top.grab_set()
+        pane = ttk.Frame(top, padding=18)
+        pane.pack(fill="both", expand=True)
+        pane.columnconfigure(1, weight=1)
+        ttk.Label(pane, text="MySQL / MariaDB", font=("Segoe UI", 13, "bold")).grid(
+            row=0, columnspan=2, sticky="w", pady=(0, 12))
+        options = {**DEFAULT_DB, **self.config.get("mysql", {})}
+        has_password = bool(options["password"])
+        replace_password = tk.BooleanVar(top, value=not has_password)
+        entries = {}
+        for index, (key, label) in enumerate([
+            ("host", "Server address"), ("port", "Port"), ("database", "Database"),
+            ("user", "Username"), ("password", "Password")
+        ], 1):
+            ttk.Label(pane, text=label).grid(row=index, column=0, sticky="w", padx=(0, 16))
+            entry = ttk.Entry(pane, width=36, show="*" if key == "password" else "")
+            if key != "password":
+                entry.insert(0, str(options[key]))
+            entry.grid(row=index, column=1, sticky="ew", pady=5)
+            entries[key] = entry
 
-        ttk.Label(top, text="Settings", font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=12, pady=(12, 6))
-        ttk.Label(top, text="(Add settings fields here later)", foreground="gray").pack(anchor="w", padx=12)
-        ttk.Button(top, text="Close", command=top.destroy).pack(pady=14)
+        if has_password:
+            def toggle_password():
+                field = entries["password"]
+                field.configure(state="normal")
+                field.delete(0, "end")
+                if replace_password.get():
+                    field.focus_set()
+                else:
+                    field.insert(0, "********")
+                    field.configure(state="disabled")
+
+            toggle_password()
+            ttk.Checkbutton(pane, text="Replace saved password", variable=replace_password,
+                            command=toggle_password).grid(row=6, column=1, sticky="w")
+
+        def apply():
+            values = {k: e.get() if k == "password" else e.get().strip() for k, e in entries.items()}
+            try:
+                if not all(values[k] for k in ("host", "database", "user")):
+                    raise ValueError("Enter a server address, database and username.")
+                if not values["port"].isdecimal() or not 1 <= int(values["port"]) <= 65535:
+                    raise ValueError("Use a port between 1 and 65535.")
+                values["port"] = int(values["port"])
+                self.connect(values, True, reuse_password=not replace_password.get())
+            except Exception as exc:
+                messagebox.showerror("Could not save connection", str(exc), parent=top)
+                return
+            top.destroy()
+
+        ttk.Label(pane, text="Use an existing database. Missing tables will be created.").grid(
+            row=7, columnspan=2, sticky="w", pady=10)
+        buttons = ttk.Frame(pane)
+        buttons.grid(row=8, columnspan=2, sticky="ew")
+        ttk.Button(buttons, text="Save and connect", command=apply).pack(side="right")
+        ttk.Button(buttons, text="Cancel", command=top.destroy).pack(side="right", padx=6)
+
+    def export_project(self):
+        project = self.project_var.get()
+        if not self.storage or not project or project == "No projects":
+            return
+        filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", project).rstrip(". ")
+        if not filename or re.match(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", filename):
+            filename = "Project_" + filename
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="Export Project", initialfile=filename + ".csv",
+            defaultextension=".csv", filetypes=[("CSV files", "*.csv")], confirmoverwrite=True)
+        if not path:
+            return
+        if Path(path).suffix.lower() != ".csv":
+            messagebox.showerror("Export Project", "Choose a filename ending in .csv.")
+            return
+        try:
+            count = self.storage.export_csv(project, path)
+        except Exception as exc:
+            messagebox.showerror("Export failed", str(exc))
+            return
+        messagebox.showinfo("Export Project", f"Exported {count} licenses to\n{path}")
+
+    def import_csv(self, parent):
+        paths = filedialog.askopenfilenames(parent=parent, initialdir=self.config.get("folder_path", "Licenses"),
+                                            filetypes=[("License projects", "*.csv")])
+        if not paths:
+            return
+        count = 0
+        errors = []
+        for path in paths:
+            try:
+                count += self.storage.import_csv(path)
+            except Exception as exc:
+                errors.append(f"{Path(path).name}: {exc}")
+        self._load_projects()
+        self.refresh_table()
+        report = messagebox.showwarning if errors else messagebox.showinfo
+        report("CSV import", "\n".join([f"Imported {count} licenses.", *errors]), parent=parent)
+
+    def open_project_editor(self):
+        top = tk.Toplevel(self.root)
+        top.withdraw()
+        top.title("Project Editor")
+        top.transient(self.root)
+        top.resizable(False, False)
+        pane = ttk.Frame(top, style="Card.TFrame", padding=22)
+        pane.pack(fill="both", expand=True)
+        pane.columnconfigure((0, 1), weight=1, uniform="actions")
+        ttk.Label(pane, text="Project Editor", style="PanelTitle.TLabel").grid(
+            row=0, columnspan=2, sticky="w", pady=(0, 16))
+        prompt = "Selected project" if self.storage else "Connect to a database in Settings first."
+        ttk.Label(pane, text=prompt, style="Section.TLabel").grid(
+            row=1, columnspan=2, sticky="w", pady=(0, 6))
+        has_project = bool(self.storage and self.project_var.get() not in ("", "No projects"))
+        selector = ttk.Combobox(pane, values=self.project_cb["values"], textvariable=self.project_var,
+                                state="readonly" if has_project else "disabled", width=42)
+        selector.grid(row=2, columnspan=2, sticky="ew", pady=(0, 12))
+        selector.bind("<<ComboboxSelected>>", lambda event: self._on_project_changed())
+
+        def run(action):
+            top.destroy()
+            action()
+
+        actions = [
+            ("Create Project", self.create_project, bool(self.storage)),
+            ("Edit Project", self.edit_project, has_project),
+            ("Import Project", lambda: self.import_csv(self.root), bool(self.storage)),
+            ("Export Project", self.export_project, has_project),
+        ]
+        for index, (label, action, enabled) in enumerate(actions):
+            button = ttk.Button(pane, text=label, command=lambda fn=action: run(fn),
+                                style="Primary.TButton" if index == 0 else "Secondary.TButton",
+                                state="normal" if enabled else "disabled")
+            button.grid(row=3 + index // 2, column=index % 2, sticky="ew",
+                        padx=(6, 0) if index % 2 else (0, 6), pady=5)
+        ttk.Separator(pane).grid(row=5, columnspan=2, sticky="ew", pady=16)
+        ttk.Button(pane, text="Exit Application", style="Danger.Secondary.TButton",
+                   command=self.on_close).grid(row=6, column=0, sticky="w")
+        close = ttk.Button(pane, text="Close", command=top.destroy, style="Secondary.TButton")
+        close.grid(row=6, column=1, sticky="e")
+        top.bind("<Escape>", lambda event: top.destroy())
+        top.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - top.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - top.winfo_reqheight()) // 2
+        top.geometry(f"+{max(0, x)}+{max(0, y)}")
+        top.deiconify()
+        top.grab_set()
+        close.focus_set()
 
     # ---------- Create Project ----------
     def create_project(self):
@@ -371,6 +624,58 @@ class LicenseLoggerGUI:
         self.refresh_table()
 
 
+    def edit_project(self):
+        project = self.project_var.get()
+        if not project or project == "No projects":
+            return
+        top = tk.Toplevel(self.root)
+        top.title("Edit Project")
+        top.transient(self.root)
+        top.grab_set()
+        pane = ttk.Frame(top, padding=18)
+        pane.pack(fill="both", expand=True)
+        ttk.Label(pane, text="Project name").pack(anchor="w")
+        entry = ttk.Entry(pane, width=48)
+        entry.insert(0, project)
+        entry.pack(fill="x", pady=(6, 18))
+        entry.selection_range(0, "end")
+        entry.focus_set()
+
+        def apply_change(delete=False):
+            name = entry.get().strip()
+            if delete and not messagebox.askyesno(
+                "Delete Project",
+                f'Permanently delete "{project}" and all its licenses?\n\nThis cannot be undone.',
+                parent=top, icon="warning", default="no"
+            ):
+                return
+            try:
+                if delete:
+                    self.storage.deleteProject(project)
+                else:
+                    self.storage.renameProject(project, name)
+            except Exception as exc:
+                messagebox.showerror("Edit Project", str(exc), parent=top)
+                return
+            top.destroy()
+            self.config["last_project"] = "" if delete else name
+            self._show_projects([])
+            self._load_projects()
+            self.refresh_table()
+            if self.project_var.get() != "No projects":
+                self.config["last_project"] = self.project_var.get()
+            try:
+                save_config(self.config)
+            except OSError as exc:
+                messagebox.showwarning("Could not save project selection", str(exc))
+
+        buttons = ttk.Frame(pane)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="Delete Project", command=lambda: apply_change(True)).pack(side="left")
+        ttk.Button(buttons, text="Save", command=apply_change).pack(side="right")
+        ttk.Button(buttons, text="Cancel", command=top.destroy).pack(side="right", padx=8)
+        top.bind("<Escape>", lambda event: top.destroy())
+
     # ---------- Add Licenses ----------
     def add_licenses(self):
         project = self.project_var.get().strip()
@@ -379,73 +684,22 @@ class LicenseLoggerGUI:
             return
 
         def on_submit(licenses):
-            added = 0
-            for lic in licenses:
-                try:
-                    # Add as Unused, then clear serial number because your storage writes a serial by default
-                    self.storage.AddSingleLicense(project, lic, status="Unused")
-
-                    # Find the last added row (highest ID) and clear SerialNumber
-                    rows = self.storage.fetchAllLicenses(project) or []
-                    max_id = max(int(r["ID"]) for r in rows if str(r.get("ID", "")).isdigit())
-                    self.storage.editLicense(project, max_id, {"SerialNumber": ""})
-
-                    added += 1
-                except Exception:
-                    continue
+            try:
+                added = self.storage.AddLicenses(project, licenses)
+            except Exception as exc:
+                messagebox.showerror("Import failed", str(exc))
+                self.refresh_table()
+                return False
 
             messagebox.showinfo("Done", f"Added {added} license(s).")
             self.refresh_table()
 
         AddLicensesDialog(self.root, on_submit)
 
-    # ---------- Worked / Didn't Work ----------
-    def mark_worked(self):
-        project = self.project_var.get().strip()
-        if not project or project == "No projects":
-            messagebox.showwarning("Missing", "Please create/select a project first.")
-            return
-
-        row = self._get_next_unused_row()
-        if not row:
-            messagebox.showinfo("No Unused", "There are no unused licenses to mark as Used.")
-            return
-
-        # Use machine serial (matches your backend logic)
-        serial = self.storage.getSerialNumber()
-
-        try:
-            self.storage.editLicense(project, row["ID"], {"Status": "Used", "SerialNumber": serial})
-        except Exception as e:
-            messagebox.showerror("Error", str(e))
-            return
-
-        self.refresh_table()
-
-    def mark_expired(self):
-        project = self.project_var.get().strip()
-        if not project or project == "No projects":
-            messagebox.showwarning("Missing", "Please create/select a project first.")
-            return
-
-        row = self._get_next_unused_row()
-        if not row:
-            messagebox.showinfo("No Unused", "There are no unused licenses to mark as Expired.")
-            return
-
-        if not messagebox.askyesno("Confirm", "Mark the next unused license as Expired?"):
-            return
-
-        try:
-            self.storage.editLicense(project, row["ID"], {"Status": "Expired"})
-        except Exception as e:
-            messagebox.showerror("Error", str(e))
-            return
-
-        self.refresh_table()
-
     # ---------- Table ----------
     def refresh_table(self):
+        self.visible_rows = []
+        self.table_title.configure(text="Licenses")
         for item in self.tree.get_children():
             self.tree.delete(item)
 
@@ -456,8 +710,11 @@ class LicenseLoggerGUI:
 
         try:
             rows = self.storage.fetchAllLicenses(project) or []
-        except Exception:
+        except Exception as exc:
+            messagebox.showerror("Database error", str(exc))
             rows = []
+        self.visible_rows = rows
+        self.table_title.configure(text=f"Licenses ({len(rows)})")
 
         for r in rows:
             status = str(r.get("Status", "")).strip().lower()
@@ -474,7 +731,7 @@ class LicenseLoggerGUI:
             self.tree.insert("", "end", values=[r.get(c, "") for c in COLUMNS], tags=tag)
 
 
-        self._update_next_unused_license()
+        self._update_next_unused_license(rows)
 
     # ---------- Edit/Delete (optional) ----------
     def edit_selection(self):
@@ -607,8 +864,10 @@ class EditLicenseDialog(tk.Toplevel):
 if __name__ == "__main__":
     root = tk.Tk()
 
-    config = load_config()
-    storage = LicenseStorage(config.get("folder_path", "Projects"))
-
-    app = LicenseLoggerGUI(root, storage, config)
+    try:
+        config = load_config()
+    except (OSError, ValueError) as exc:
+        messagebox.showerror("Cannot read config.json", str(exc))
+        raise SystemExit(1)
+    app = LicenseLoggerGUI(root, None, config)
     root.mainloop()

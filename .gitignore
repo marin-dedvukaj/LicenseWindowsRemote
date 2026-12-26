@@ -5,3 +5,6 @@
 /TestFiles
 /licenses
 /v2
+/.deps/
+/config.json
+/config.json.tmp
